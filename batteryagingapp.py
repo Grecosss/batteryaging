@@ -328,7 +328,7 @@ def diagnose(cap, eol, rul, fault_active, auto, c_rate):
     if fault_active:
         return "CRITICAL", "Εντοπίστηκε βλάβη κυψέλης: απότομη πτώση χωρητικότητας και άνοδος αντίστασης.", action
     if cap <= eol:
-        return "CRITICAL", f"Τέλος ζωής: η χωρητικότητα ({cap:.3f} Ah) είναι κάτω από το όριο ({eol} Ah).", action
+        return "CRITICAL", f"Τέλος ζωής: η χωρητικότητα ({cap:.3f} Ah) είναι κάτω από το όριο ({eol:.3f} Ah).", action
     if rul <= 15:
         return "CRITICAL", f"Επικείμενη αστοχία: το twin υπολογίζει περίπου {rul} κύκλους ζωής.", action
     if rul <= 35:
@@ -352,10 +352,17 @@ def fmt_rul(fc, cap, eol):
 st.title("🔋 Battery Digital Twin με κλειστό βρόχο ελέγχου")
 st.caption("NASA Li-ion dataset · υβριδικό μοντέλο (fleet ML + τοπικό fit) · πρόβλεψη RUL με αβεβαιότητα · έλεγχος BMS")
 
+with st.sidebar.expander("Δεδομένα"):
+    uploaded = st.file_uploader("Άλλο metadata.csv (προαιρετικό)", type="csv",
+                                help="Αν δεν ανεβάσεις κάτι, χρησιμοποιείται το metadata.csv του φακέλου.")
+
 try:
-    all_data = load_data("metadata.csv")
+    all_data = load_data(uploaded if uploaded is not None else "metadata.csv")
 except FileNotFoundError:
     st.error("Δεν βρήκα το αρχείο `metadata.csv` στον φάκελο της εφαρμογής.")
+    st.stop()
+except (KeyError, ValueError):
+    st.error("Το αρχείο δεν έχει τη μορφή του NASA metadata (χρειάζονται οι στήλες type, battery_id, Capacity, ambient_temperature).")
     st.stop()
 
 valid_batteries = sorted(b for b in all_data["battery_id"].unique()
@@ -373,7 +380,17 @@ total_cycles = int(bat_df["cycle"].max())
 bat_cycles = bat_df["cycle"].values
 bat_temp = float(bat_df["ambient_temperature"].iloc[0])
 
-eol_limit = st.sidebar.slider("Όριο τέλους ζωής, EOL (Ah)", 1.20, 1.60, 1.40, 0.05)
+first_cap = float(bat_df["Capacity"].iloc[0])
+eol_mode = st.sidebar.radio("Ορισμός τέλους ζωής (EOL)", ["Ποσοστό της αρχικής χωρητικότητας", "Απόλυτη τιμή (Ah)"],
+                            help="Το ποσοστό είναι πιο δίκαιο ανάμεσα σε μπαταρίες που ξεκινούν από διαφορετική χωρητικότητα (π.χ. στους 4 °C).")
+if eol_mode.startswith("Ποσοστό"):
+    eol_pct = st.sidebar.slider("EOL όταν η χωρητικότητα πέσει στο (%)", 60, 85, 70, 1)
+    eol_limit = round(first_cap * eol_pct / 100, 3)
+    ref_cap = first_cap          # SoH ως προς την πρώτη μέτρηση
+    st.sidebar.caption(f"Όριο για αυτή τη μπαταρία: {eol_limit:.3f} Ah")
+else:
+    eol_limit = st.sidebar.slider("Όριο EOL (Ah)", 1.00, 1.70, 1.40, 0.05)
+    ref_cap = NOMINAL_AH         # SoH ως προς την ονομαστική χωρητικότητα
 stress_factor = st.sidebar.slider("Καταπόνηση (οδήγηση / ταχυφόρτιση)", 1.0, 1.5, 1.0, 0.05,
                                   help="Στο 1.0 βλέπουμε τα πραγματικά δεδομένα του NASA. Πάνω από 1.0 η φθορά επιταχύνεται.")
 
@@ -419,7 +436,8 @@ def get_plant(auto):
                           st.session_state.fault_cycle, eol_limit)
 
 
-tab_live, tab_whatif, tab_arch = st.tabs(["📡 Live twin", "🧪 Σενάρια & επαλήθευση", "🏗️ Αρχιτεκτονική"])
+tab_live, tab_whatif, tab_fleet, tab_arch = st.tabs(
+    ["📡 Live twin", "🧪 Σενάρια & επαλήθευση", "🚗 Στόλος", "🏗️ Αρχιτεκτονική"])
 
 # ----------------------------------------------------------------------
 # Tab 1: live
@@ -439,7 +457,7 @@ with tab_live:
         plant = get_plant(auto_mitigation)
         q, r, c_hist = plant["q"], plant["r"], plant["c_hist"]
         cap = float(q[cyc - 1])
-        soh = cap / NOMINAL_AH * 100
+        soh = cap / ref_cap * 100
         c_rate = float(c_hist[cyc - 1])
         fault_active = plant["fault_detected_cycle"] is not None and plant["fault_detected_cycle"] <= cyc
 
@@ -458,7 +476,8 @@ with tab_live:
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Κύκλος", f"{cyc} / {total_cycles}", "ζωντανή ροή" if ss.live_mode else "σε παύση",
                   delta_color="off")
-        k2.metric("State of Health", f"{soh:.1f}%", f"{cap:.3f} Ah", delta_color="off")
+        k2.metric("State of Health", f"{soh:.1f}%", f"{cap:.3f} Ah", delta_color="off",
+                  help="Ως προς την πρώτη μέτρηση ή την ονομαστική χωρητικότητα, ανάλογα με τον ορισμό του EOL.")
         k3.metric("RUL (κύκλοι)", rul_txt, rul_sub, delta_color="off")
         r_label = "μέτρηση Re+Rct" if bat_df["r_measured"].iloc[0] else "εκτίμηση (δεν υπάρχουν Re/Rct)"
         k4.metric("Αντίσταση", f"{r[cyc - 1]:.0f} mΩ", r_label, delta_color="off")
@@ -501,7 +520,7 @@ with tab_live:
             fig.add_trace(go.Scatter(x=[ss.fault_cycle], y=[q[ss.fault_cycle - 1]], mode="markers",
                                      name="Βλάβη", marker=dict(color="red", size=14, symbol="x")))
         fig.add_hline(y=eol_limit, line_dash="dot", line_color="#FF4B4B",
-                      annotation_text=f"EOL {eol_limit} Ah")
+                      annotation_text=f"EOL {eol_limit:.2f} Ah")
         fig.update_layout(title=f"Μπαταρία {selected_bat}: μετρήσεις και πρόβλεψη του twin",
                           xaxis_title="Κύκλος", yaxis_title="Χωρητικότητα (Ah)",
                           yaxis=dict(range=[min(1.0, float(q.min()) - 0.05), 2.1]),
@@ -524,7 +543,7 @@ with tab_live:
             recent = pd.DataFrame({
                 "Κύκλος": bat_cycles[lo_i:cyc],
                 "Χωρητικότητα (Ah)": q[lo_i:cyc].round(3),
-                "SoH (%)": (q[lo_i:cyc] / NOMINAL_AH * 100).round(1),
+                "SoH (%)": (q[lo_i:cyc] / ref_cap * 100).round(1),
                 "R (mΩ)": r[lo_i:cyc].round(0),
                 "C-rate": c_hist[lo_i:cyc],
             })
@@ -587,8 +606,57 @@ with tab_whatif:
             if len(errs):
                 st.metric("Μέσο απόλυτο σφάλμα RUL", f"{errs.mean():.1f} κύκλοι")
 
+    st.markdown("---")
+    st.subheader("Εξαγωγή αποτελεσμάτων")
+    cur_plant = get_plant(auto_mitigation)
+    telemetry = pd.DataFrame({
+        "cycle": bat_cycles,
+        "capacity_ah": cur_plant["q"].round(4),
+        "soh_pct": (cur_plant["q"] / ref_cap * 100).round(2),
+        "resistance_mohm": cur_plant["r"].round(1),
+        "c_rate": cur_plant["c_hist"],
+    })
+    events_df = pd.DataFrame(cur_plant["events"], columns=["cycle", "level", "text", "action"])
+    d1, d2 = st.columns(2)
+    d1.download_button("⬇ Τηλεμετρία & C-rate (CSV)", telemetry.to_csv(index=False).encode("utf-8"),
+                       file_name=f"{selected_bat}_telemetry.csv", mime="text/csv")
+    d2.download_button("⬇ Συμβάντα BMS (CSV)", events_df.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"{selected_bat}_events.csv", mime="text/csv")
+
 # ----------------------------------------------------------------------
-# Tab 3: αρχιτεκτονική
+# Tab 3: στόλος
+# ----------------------------------------------------------------------
+with tab_fleet:
+    st.subheader("Σύγκριση όλων των μπαταριών του dataset")
+    st.caption("Πραγματικά δεδομένα (χωρίς προσομοίωση). Το EOL ακολουθεί τη ρύθμιση του sidebar.")
+
+    rows, fig3 = [], go.Figure()
+    for bid in valid_batteries:
+        b = all_data[all_data["battery_id"] == bid].reset_index(drop=True)
+        cap0 = float(b["Capacity"].iloc[0])
+        limit = round(cap0 * eol_pct / 100, 3) if eol_mode.startswith("Ποσοστό") else eol_limit
+        hit = np.where(b["Capacity"].values <= limit)[0]
+        rows.append({
+            "Μπαταρία": bid,
+            "Θερμοκρασία (°C)": float(b["ambient_temperature"].iloc[0]),
+            "Κύκλοι": len(b),
+            "Αρχική (Ah)": round(cap0, 3),
+            "Τελική (Ah)": round(float(b["Capacity"].iloc[-1]), 3),
+            "Κύκλος EOL": int(hit[0] + 1) if len(hit) else "δεν φτάνει",
+            "Αύξηση αντίστασης (%)": round((b["r_mohm"].iloc[-1] / b["r_mohm"].iloc[0] - 1) * 100, 1),
+        })
+        fig3.add_trace(go.Scatter(x=b["cycle"], y=b["Capacity"] / cap0 * 100, mode="lines", name=bid,
+                                  line=dict(width=4 if bid == selected_bat else 1.5)))
+    fig3.update_layout(template="plotly_dark", height=380, xaxis_title="Κύκλος",
+                       yaxis_title="Χωρητικότητα ως % της αρχικής",
+                       margin=dict(l=20, r=20, t=30, b=20), legend=dict(orientation="h", y=-0.25))
+    st.plotly_chart(fig3)
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
+    st.caption("Η επιλεγμένη μπαταρία φαίνεται με την πιο χοντρή γραμμή. Οι μπαταρίες σε χαμηλή θερμοκρασία "
+               "γερνούν πολύ πιο γρήγορα, γι' αυτό το Random Forest παίρνει ως είσοδο και τη θερμοκρασία.")
+
+# ----------------------------------------------------------------------
+# Tab 4: αρχιτεκτονική
 # ----------------------------------------------------------------------
 with tab_arch:
     st.subheader("Πώς δουλεύει το twin")
@@ -613,5 +681,6 @@ with tab_arch:
 **Περιορισμοί (να τους αναφέρεις στην εργασία).**
 - Η επίδραση του C-rate στη φθορά (`FADE_MULT`) είναι παραδοχή, γιατί το NASA dataset έχει σταθερό ρεύμα φόρτισης.
 - Η βλάβη κυψέλης είναι συνθετική, προσομοιώνεται με απότομη πτώση 12% και άνοδο αντίστασης 30%.
-- Η αυτονομία δεν εμφανίζεται πια, γιατί ήταν σκέτη εκτίμηση χωρίς πραγματική βάση.
+- Η αντίσταση είναι Re+Rct από impedance (EIS), δεν είναι η DC εσωτερική αντίσταση του BMS.
+- Η αυτονομία δεν εμφανίζεται, γιατί θα ήταν εκτίμηση χωρίς πραγματική βάση.
 """)
