@@ -1,160 +1,295 @@
 import streamlit as st
-import numpy as np
 import pandas as pd
+import numpy as np
 import plotly.graph_objects as go
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import Ridge
-import time
+from datetime import datetime
 
-st.set_page_config(page_title="EV Battery Digital Twin", layout="wide")
+# --- ΡΥΘΜΙΣΗ ΣΕΛΙΔΑΣ ---
+st.set_page_config(
+    page_title="EV Battery Digital Twin",
+    page_icon="🔋",
+    layout="wide"
+)
 
-st.title("🔋 EV Battery Data-Driven Digital Twin & Fault Prediction")
-st.markdown("Real-time προσομοίωση τηλεμετρίας EV, εκτίμηση **SoH**, πρόβλεψη **RUL** με Machine Learning και αυτόματη ειδοποίηση βλαβών (NASA Battery Aging Dataset).")
-
-# Διαβάζει το metadata.csv απευθείας από το GitHub repository
-METADATA_PATH = "metadata.csv"
-
+# --- 1. ΦΟΡΤΩΣΗ & ΚΑΘΑΡΙΣΜΟΣ ΔΕΔΟΜΕΝΩΝ NASA ---
 @st.cache_data
-def load_and_prepare_data(path):
-    df = pd.read_csv(path)
-    df = df[df['type'].astype(str).str.lower() == 'discharge'].copy()
-    df['Capacity'] = pd.to_numeric(df['Capacity'], errors='coerce')
-    df = df.dropna(subset=['Capacity'])
+def load_data(file_path="metadata.csv"):
+    df = pd.read_csv(file_path)
     
-    processed_dfs = []
-    for bat_id, group in df.groupby('battery_id'):
-        g = group.reset_index(drop=True).copy()
-        g['Cycle'] = np.arange(1, len(g) + 1)
-        init_cap = max(g['Capacity'].iloc[0], 2.0)
-        g['SoH_Percent'] = (g['Capacity'] / init_cap) * 100
-        g['Cap_Drop_Rate'] = g['Capacity'].diff().fillna(0)
-        processed_dfs.append(g)
+    # Κρατάμε μόνο τους κύκλους αποφόρτισης (εκεί μετριέται η πραγματική χωρητικότητα)
+    discharge_df = df[df["type"].astype(str).str.lower() == "discharge"].copy()
+    discharge_df["Capacity"] = pd.to_numeric(discharge_df["Capacity"], errors="coerce")
+    discharge_df = discharge_df.dropna(subset=["Capacity"])
+    
+    # Φτιάχνουμε αρίθμηση κύκλων και υπολογίζουμε το SoH ανά μπαταρία
+    clean_list = []
+    for bat_id, group in discharge_df.groupby("battery_id"):
+        temp = group.reset_index(drop=True).copy()
+        temp["cycle"] = np.arange(1, len(temp) + 1)
         
-    return pd.concat(processed_dfs, ignore_index=True)
+        # Αρχική ονομαστική χωρητικότητα (περίπου 2.0 Ah για τις μπαταρίες 18650 της NASA)
+        initial_cap = max(temp["Capacity"].iloc[0], 2.0)
+        temp["soh"] = (temp["Capacity"] / initial_cap) * 100
+        temp["drop_rate"] = temp["Capacity"].diff().fillna(0)
+        clean_list.append(temp)
+        
+    return pd.concat(clean_list, ignore_index=True)
 
-full_df = load_and_prepare_data(METADATA_PATH)
 
+# --- 2. ΕΚΠΑΙΔΕΥΣΗ ΜΟΝΤΕΛΟΥ MACHINE LEARNING ---
 @st.cache_resource
-def train_fleet_ml_model(df, target_battery):
-    train_fleet = df[(df['battery_id'] != target_battery) & (df['Cycle'] <= 200)]
-    if len(train_fleet) < 50:
-        train_fleet = df.copy()
-    X = train_fleet[['Cycle', 'ambient_temperature']].fillna(24)
-    y = train_fleet['Capacity']
-    rf = RandomForestRegressor(n_estimators=100, max_depth=6, random_state=42)
-    rf.fit(X, y)
-    return rf
+def train_ml_model(data, active_battery):
+    # Εκπαιδεύουμε ένα Random Forest σε όλες τις ΑΛΛΕΣ μπαταρίες του dataset
+    other_batteries = data[(data["battery_id"] != active_battery) & (data["cycle"] <= 200)]
+    if len(other_batteries) < 50:
+        other_batteries = data.copy()
+        
+    features = other_batteries[["cycle", "ambient_temperature"]].fillna(24)
+    target = other_batteries["Capacity"]
+    
+    model = RandomForestRegressor(n_estimators=100, max_depth=6, random_state=42)
+    model.fit(features, target)
+    return model
 
-# --- SIDEBAR: ΕΛΕΓΧΟΣ DIGITAL TWIN ---
-st.sidebar.header("🎛️ Έλεγχος Digital Twin")
-batteries = sorted([b for b in full_df['battery_id'].unique() if len(full_df[full_df['battery_id'] == b]) >= 30])
-default_idx = batteries.index("B0005") if "B0005" in batteries else 0
-battery_choice = st.sidebar.selectbox("Επιλογή Μπαταρίας EV (Asset ID)", batteries, index=default_idx)
 
-df = full_df[full_df['battery_id'] == battery_choice].reset_index(drop=True)
-max_cycles = int(df['Cycle'].max())
+# --- 3. ΠΡΟΒΛΕΨΗ ΖΩΗΣ ΜΠΑΤΑΡΙΑΣ (RUL) ---
+def predict_battery_life(history_df, rf_model, max_cycles, stress_factor=1.0, fault_injected=False):
+    current_cycle = int(history_df["cycle"].iloc[-1])
+    last_cap = float(history_df["Capacity"].iloc[-1])
+    amb_temp = float(history_df["ambient_temperature"].iloc[-1]) if "ambient_temperature" in history_df.columns else 24.0
+    
+    # Αν προκαλέσαμε τεχνητή βλάβη (stress spike), ρίχνουμε απότομα την τρέχουσα χωρητικότητα
+    if fault_injected:
+        last_cap = last_cap * 0.88
 
-eol_threshold_ah = st.sidebar.slider("Όριο Αστοχίας / End-of-Life (Ah)", 1.20, 1.60, 1.40, 0.05)
-stress_factor = st.sidebar.slider("EV Fast-Charging Stress (What-If)", 1.0, 1.5, 1.0, 0.05,
-                                  help="Προσομοιώνει επιταχυνόμενη γήρανση λόγω συχνής ταχυφόρτισης DC.")
+    # Προβλέπουμε τους επόμενους 60 κύκλους
+    future_cycles = np.arange(current_cycle + 1, max_cycles + 60)
+    
+    # Τοπική γραμμική προσαρμογή στην πορεία της συγκεκριμένης μπαταρίας
+    local_reg = Ridge(alpha=1.0)
+    local_reg.fit(history_df[["cycle"]].values, history_df["Capacity"].values)
+    local_pred = local_reg.predict(future_cycles.reshape(-1, 1))
+    
+    # Γενική πρόβλεψη από το Random Forest του στόλου
+    future_X = pd.DataFrame({"cycle": future_cycles, "ambient_temperature": amb_temp})
+    fleet_pred = rf_model.predict(future_X)
+    
+    # Συνδυασμός των δύο (υβριδική πρόβλεψη)
+    combined_pred = 0.65 * local_pred + 0.35 * fleet_pred
+    
+    # Ευθυγράμμιση με το τελευταίο σημείο τηλεμετρίας και εφαρμογή του stress factor
+    aligned_pred = combined_pred + (last_cap - combined_pred[0])
+    final_pred = last_cap - (last_cap - aligned_pred) * stress_factor
+    
+    return future_cycles, final_pred, last_cap
+
+
+# --- 4. ΕΛΕΓΧΟΣ ΥΓΕΙΑΣ & ΕΝΤΟΠΙΣΜΟΣ ΒΛΑΒΩΝ ---
+def check_battery_health(current_cap, eol_limit, rul, drop_rate, fault_injected):
+    if fault_injected:
+        return "CRITICAL", "🛑 ΑΝΙΧΝΕΥΘΗΚΕ ΑΠΟΤΟΜΗ ΒΛΑΒΗ ΚΥΨΕΛΗΣ! Εσωτερικό βραχυκύκλωμα / πτώση τάσης. Ακινητοποιήστε το όχημα."
+    if current_cap <= eol_limit:
+        return "CRITICAL", f"🛑 END OF LIFE (EOL): Η χωρητικότητα ({current_cap:.3f} Ah) έπεσε κάτω από το όριο ασφαλείας ({eol_limit} Ah). Απαιτείται αντικατάσταση μπαταρίας!"
+    if isinstance(rul, int) and rul <= 15:
+        return "CRITICAL", f"🚨 ΕΠΙΚΕΙΜΕΝΗ ΑΣΤΟΧΙΑ: Το ML μοντέλο προβλέπει βλάβη σε μόλις {rul} κύκλους. Προγραμματίστε άμεσα service."
+    if isinstance(rul, int) and rul <= 35:
+        return "WARNING", f"⚠️ ΑΥΞΗΜΕΝΗ ΦΘΟΡΑ: Απομένουν περίπου {rul} κύκλοι ζωής. Περιορίστε την ταχυφόρτιση (DC Fast Charging)."
+    if drop_rate < -0.015:
+        return "WARNING", f"⚠️ ΑΝΩΜΑΛΙΑ ΡΥΘΜΟΥ ΠΤΩΣΗΣ: Απότομη απώλεια χωρητικότητας ({drop_rate*1000:.1f} mAh στον τελευταίο κύκλο)."
+    
+    return "OK", "✅ ΚΑΤΑΣΤΑΣΗ ΦΥΣΙΟΛΟΓΙΚΗ: Όλες οι παράμετροι του BMS λειτουργούν εντός ορίων."
+
+
+# --- ΚΥΡΙΩΣ ΕΦΑΡΜΟΓΗ ---
+st.title("🔋 EV Battery Live Digital Twin")
+st.caption("Real-time προσομοίωση τηλεμετρίας μπαταρίας ηλεκτρικού οχήματος & πρόβλεψη βλαβών (NASA Dataset)")
+
+try:
+    all_data = load_data("metadata.csv")
+except FileNotFoundError:
+    st.error("Δεν βρέθηκε το αρχείο `metadata.csv`. Βεβαιώσου ότι υπάρχει στον ίδιο φάκελο με τον κώδικα.")
+    st.stop()
+
+# Κρατάμε μπαταρίες που έχουν αρκετούς κύκλους για ωραία προσομοίωση
+valid_batteries = sorted([b for b in all_data["battery_id"].unique() if len(all_data[all_data["battery_id"] == b]) >= 30])
+
+# --- ΠΛΑΪΝΟ ΜΕΝΟΥ ΕΛΕΓΧΟΥ (SIDEBAR) ---
+st.sidebar.header("⚙️ Ρυθμίσεις Οχήματος (EV)")
+default_idx = valid_batteries.index("B0005") if "B0005" in valid_batteries else 0
+selected_bat = st.sidebar.selectbox("Μπαταρία EV (Asset ID)", valid_batteries, index=default_idx)
+
+bat_df = all_data[all_data["battery_id"] == selected_bat].reset_index(drop=True)
+total_cycles = int(bat_df["cycle"].max())
+
+eol_limit = st.sidebar.slider("Όριο Αντικατάστασης EOL (Ah)", 1.20, 1.60, 1.40, 0.05)
+stress_factor = st.sidebar.slider("Καταπόνηση Ταχυφόρτισης (Stress)", 1.0, 1.5, 1.0, 0.05)
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("📡 Real-Time Data Feed")
+st.sidebar.subheader("📡 Έλεγχος Live Ροής")
 
-if 'sim_cycle' not in st.session_state or st.session_state.get('last_bat') != battery_choice:
-    st.session_state.sim_cycle = 15
-    st.session_state.last_bat = battery_choice
-    st.session_state.is_streaming = False
+# Αρχικοποίηση μνήμης (Session State)
+if "current_cycle" not in st.session_state or st.session_state.get("active_bat") != selected_bat:
+    st.session_state.current_cycle = 15
+    st.session_state.active_bat = selected_bat
+    st.session_state.live_mode = False
+    st.session_state.fault_injected = False
+    st.session_state.event_log = []
 
-col_btn1, col_btn2 = st.sidebar.columns(2)
-if col_btn1.button("▶️ Start Stream", use_container_width=True):
-    st.session_state.is_streaming = True
-if col_btn2.button("⏸️ Pause", use_container_width=True):
-    st.session_state.is_streaming = False
+col1, col2 = st.sidebar.columns(2)
+if col1.button("▶️ Start Live", use_container_width=True):
+    st.session_state.live_mode = True
+if col2.button("⏸️ Pause", use_container_width=True):
+    st.session_state.live_mode = False
 
-if st.sidebar.button("🔄 Reset στον Κύκλο 15", use_container_width=True):
-    st.session_state.is_streaming = False
-    st.session_state.sim_cycle = 15
+col3, col4 = st.sidebar.columns(2)
+if col3.button("🔄 Reset", use_container_width=True):
+    st.session_state.live_mode = False
+    st.session_state.current_cycle = 15
+    st.session_state.fault_injected = False
+    st.session_state.event_log = []
 
-if not st.session_state.is_streaming:
-    st.session_state.sim_cycle = st.sidebar.slider("Χειροκίνητος Έλεγχος Κύκλου", 10, max_cycles, st.session_state.sim_cycle)
+if col4.button("⚡ Test Βλάβης", use_container_width=True, help="Προκαλεί τεχνητή βλάβη για δοκιμή των alerts"):
+    st.session_state.fault_injected = not st.session_state.fault_injected
 
-sim_speed = st.sidebar.slider("Ταχύτητα Feed (δευτ./κύκλο)", 0.1, 1.5, 0.3, 0.1)
-current_cycle = st.session_state.sim_cycle
+refresh_rate = st.sidebar.selectbox("Ταχύτητα Ανανέωσης", [0.5, 1.0, 2.0], index=0, format_func=lambda x: f"Κάθε {x} δευτ.")
 
-# --- MACHINE LEARNING PREDICTION ---
-fleet_rf = train_fleet_ml_model(full_df, battery_choice)
-live_df = df[df['Cycle'] <= current_cycle]
+if not st.session_state.live_mode:
+    st.session_state.current_cycle = st.sidebar.slider("Χειροκίνητος Κύκλος", 10, total_cycles, st.session_state.current_cycle)
 
-online_model = Ridge(alpha=1.0)
-online_model.fit(live_df[['Cycle']].values, live_df['Capacity'].values)
+# Εκπαίδευση του ML μοντέλου μία φορά στο παρασκήνιο
+rf_model = train_ml_model(all_data, selected_bat)
 
-future_cycles = np.arange(current_cycle + 1, max_cycles + 50)
-amb_temp = float(live_df['ambient_temperature'].iloc[-1]) if 'ambient_temperature' in live_df.columns else 24.0
+# --- LIVE ΤΜΗΜΑ ΤΟΥ DASHBOARD (ΑΝΑΝΕΩΝΕΤΑΙ ΧΩΡΙΣ ΝΑ ΤΡΕΜΟΠΑΙΖΕΙ Η ΣΕΛΙΔΑ) ---
+run_interval = refresh_rate if st.session_state.live_mode else None
 
-X_future_rf = pd.DataFrame({'Cycle': future_cycles, 'ambient_temperature': amb_temp})
-pred_rf = fleet_rf.predict(X_future_rf)
-pred_online = online_model.predict(future_cycles.reshape(-1, 1))
+@st.fragment(run_every=run_interval)
+def live_digital_twin_panel():
+    # Αν είμαστε σε Live Mode, προχωράμε στον επόμενο κύκλο
+    if st.session_state.live_mode:
+        if st.session_state.current_cycle < total_cycles:
+            st.session_state.current_cycle += 1
+        else:
+            st.session_state.live_mode = False
 
-hybrid_pred = 0.6 * pred_online + 0.4 * pred_rf
-offset = live_df['Capacity'].iloc[-1] - hybrid_pred[0]
-aligned_pred = hybrid_pred + offset
-base_cap = live_df['Capacity'].iloc[-1]
-final_pred = base_cap - (base_cap - aligned_pred) * stress_factor
-
-# Υπολογισμός KPIs & RUL
-current_row = live_df.iloc[-1]
-current_cap = current_row['Capacity']
-current_soh = current_row['SoH_Percent']
-recent_drop = live_df['Cap_Drop_Rate'].tail(5).mean()
-
-eol_indices = np.where(final_pred <= eol_threshold_ah)[0]
-if current_cap <= eol_threshold_ah:
-    rul = 0
-elif len(eol_indices) > 0:
-    rul = int(eol_indices[0] + 1)
-else:
-    rul = "> 50"
-
-# --- LIVE KPIs ---
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Live Κύκλος EV", f"{current_cycle} / {max_cycles}", "Streaming..." if st.session_state.is_streaming else "Paused")
-k2.metric("State of Health (SoH)", f"{current_soh:.1f}%", f"{current_cap:.3f} Ah")
-k3.metric("ML Πρόβλεψη RUL", f"{rul} κύκλοι", f"Όριο Βλάβης: {eol_threshold_ah} Ah")
-k4.metric("Ρυθμός Φθοράς (5 κύκλων)", f"{recent_drop*1000:.2f} mAh/κύκλο", f"Temp: {amb_temp}°C")
-
-# --- ΣΥΣΤΗΜΑ ΕΙΔΟΠΟΙΗΣΗΣ ΒΛΑΒΩΝ ---
-st.subheader("🚨 Σύστημα Έγκαιρης Προειδοποίησης Βλαβών (BMS Fault Diagnostics)")
-
-if current_cap <= eol_threshold_ah:
-    st.error(f"🛑 **CRITICAL FAULT (Κύκλος {current_cycle}):** Η χωρητικότητα ({current_cap:.3f} Ah) έπεσε κάτω από το όριο ασφαλείας ({eol_threshold_ah} Ah). Κίνδυνος αδυναμίας παροχής ισχύος EV – Απαιτείται άμεση αντικατάσταση!")
-elif isinstance(rul, int) and rul <= 15:
-    st.error(f"🚨 **IMMINENT FAILURE WARNING (Κύκλος {current_cycle}):** Το ML μοντέλο προβλέπει αστοχία μπαταρίας σε **{rul} κύκλους**. Προγραμματίστε άμεσα service.")
-elif isinstance(rul, int) and rul <= 35:
-    st.warning(f"⚠️ **DEGRADATION ALERT (Κύκλος {current_cycle}):** Αυξημένη γήρανση (RUL: {rul} κύκλοι). Συνιστάται περιορισμός ταχυφόρτισης DC και έλεγχος θερμοκρασίας.")
-elif recent_drop < -0.015:
-    st.warning(f"⚠️ **ANOMALY DETECTED (Κύκλος {current_cycle}):** Ανιχνεύθηκε απότομη πτώση χωρητικότητας ({recent_drop*1000:.1f} mAh). Πιθανή εσωτερική ανισορροπία κυψελών.")
-else:
-    st.success(f"✅ **SYSTEM NOMINAL (Κύκλος {current_cycle}):** Δεν εντοπίζονται ενδείξεις βλάβης. Η μπαταρία λειτουργεί εντός προδιαγραφών.")
-
-# --- REAL-TIME ΓΡΑΦΗΜΑ ---
-fig = go.Figure()
-fig.add_trace(go.Scatter(x=live_df['Cycle'], y=live_df['Capacity'], mode='lines+markers', name='Live Τηλεμετρία EV (Measured)', line=dict(color='#00CC96', width=3), marker=dict(size=5)))
-fig.add_trace(go.Scatter(x=future_cycles, y=final_pred, mode='lines', name='ML Πρόβλεψη Υποβάθμισης (Predicted)', line=dict(color='#EF553B', width=3, dash='dash')))
-fig.add_trace(go.Scatter(x=np.concatenate([future_cycles, future_cycles[::-1]]), y=np.concatenate([final_pred * 1.015, (final_pred * 0.985)[::-1]]), fill='toself', fillcolor='rgba(239, 85, 59, 0.15)', line=dict(color='rgba(255,255,255,0)'), showlegend=True, name='Διάστημα Εμπιστοσύνης ML'))
-fig.add_hline(y=eol_threshold_ah, line_dash="dot", line_color="#FF4B4B", line_width=2, annotation_text=f"Κατώφλι Βλάβης EOL ({eol_threshold_ah} Ah)")
-
-fig.update_layout(title=f"Ψηφιακό Δίδυμο Μπαταρίας {battery_choice} — Live Feed & Πρόβλεψη Αστοχίας", xaxis_title="Κύκλοι Λειτουργίας EV", yaxis_title="Χωρητικότητα Μπαταρίας (Ah)", yaxis=dict(range=[1.0, 2.1]), hovermode="x unified", template="plotly_dark", height=480)
-st.plotly_chart(fig, use_container_width=True)
-
-with st.expander("📋 Live Telemetry Data Log (Τελευταίοι 5 Κύκλοι)", expanded=False):
-    st.dataframe(live_df[['Cycle', 'Capacity', 'SoH_Percent', 'Cap_Drop_Rate', 'ambient_temperature']].tail(5), use_container_width=True)
-
-if st.session_state.is_streaming:
-    if st.session_state.sim_cycle < max_cycles:
-        time.sleep(sim_speed)
-        st.session_state.sim_cycle += 1
-        st.rerun()
+    cyc = st.session_state.current_cycle
+    history_df = bat_df[bat_df["cycle"] <= cyc]
+    
+    # Τρέχουμε την πρόβλεψη ML
+    future_cycles, pred_cap, actual_cap = predict_battery_life(
+        history_df, rf_model, total_cycles, stress_factor, st.session_state.fault_injected
+    )
+    
+    # Υπολογισμός δεικτών
+    initial_cap = max(bat_df["Capacity"].iloc[0], 2.0)
+    soh = (actual_cap / initial_cap) * 100
+    est_range_km = int(420 * (soh / 100))  # Υποθετική αυτονομία 420 km καινούργιου EV
+    drop_rate = float(history_df["drop_rate"].iloc[-1])
+    amb_temp = float(history_df["ambient_temperature"].iloc[-1]) if "ambient_temperature" in history_df.columns else 24.0
+    
+    # Πότε πέφτει κάτω από το όριο EOL;
+    below_eol = np.where(pred_cap <= eol_limit)[0]
+    if actual_cap <= eol_limit:
+        rul = 0
+    elif len(below_eol) > 0:
+        rul = int(below_eol[0] + 1)
     else:
-        st.session_state.is_streaming = False
-        st.info("🏁 Η προσομοίωση ολοκλήρωσε όλους τους διαθέσιμους κύκλους του dataset.")
+        rul = "> 60"
+
+    # Έλεγχος για ειδοποιήσεις
+    status, alert_msg = check_battery_health(actual_cap, eol_limit, rul, drop_rate, st.session_state.fault_injected)
+
+    # Καταγραφή στο Live Event Log αν υπάρχει προειδοποίηση ή βλάβη
+    if status in ["WARNING", "CRITICAL"]:
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        log_entry = f"[{timestamp}] Κύκλος {cyc}: {alert_msg}"
+        if not st.session_state.event_log or st.session_state.event_log[0] != log_entry:
+            st.session_state.event_log.insert(0, log_entry)
+            st.session_state.event_log = st.session_state.event_log[:8]  # Κρατάμε τα 8 πιο πρόσφατα
+
+    # --- ΕΜΦΑΝΙΣΗ KPIs ---
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Κύκλος Λειτουργίας", f"{cyc} / {total_cycles}", "🟢 LIVE" if st.session_state.live_mode else "⏸️ PAUSED")
+    m2.metric("State of Health (SoH)", f"{soh:.1f}%", f"{actual_cap:.3f} Ah")
+    m3.metric("Υπολειπόμενη Ζωή (RUL)", f"{rul} κύκλοι", f"Όριο: {eol_limit} Ah")
+    m4.metric("Εκτιμώμενη Αυτονομία", f"{est_range_km} km", f"{est_range_km - 420} km από αρχική")
+    m5.metric("Θερμοκρασία Περιβ.", f"{amb_temp:.1f} °C", f"{drop_rate*1000:.1f} mAh/κύκλο")
+
+    # --- BANNER ΕΙΔΟΠΟΙΗΣΗΣ ---
+    if status == "CRITICAL":
+        st.error(alert_msg)
+    elif status == "WARNING":
+        st.warning(alert_msg)
+    else:
+        st.success(alert_msg)
+
+    # --- ΓΡΑΦΗΜΑ DIGITAL TWIN ---
+    fig = go.Figure()
+
+    # Πραγματική καμπύλη μέχρι τώρα
+    fig.add_trace(go.Scatter(
+        x=history_df["cycle"],
+        y=history_df["Capacity"],
+        mode="lines+markers",
+        name="Live Τηλεμετρία (Πραγματική)",
+        line=dict(color="#00CC96", width=3),
+        marker=dict(size=5)
+    ))
+
+    # Αν προκλήθηκε τεχνητή βλάβη, δείχνουμε το σημείο πτώσης
+    if st.session_state.fault_injected:
+        fig.add_trace(go.Scatter(
+            x=[cyc], y=[actual_cap],
+            mode="markers", name="Σημείο Βλάβης (Fault)",
+            marker=dict(color="red", size=14, symbol="x")
+        ))
+
+    # Πρόβλεψη ML
+    fig.add_trace(go.Scatter(
+        x=future_cycles,
+        y=pred_cap,
+        mode="lines",
+        name="Πρόβλεψη ML (RUL)",
+        line=dict(color="#EF553B", width=3, dash="dash")
+    ))
+
+    # Γραμμή ορίου EOL
+    fig.add_hline(
+        y=eol_limit,
+        line_dash="dot",
+        line_color="#FF4B4B",
+        annotation_text=f"Όριο Βλάβης EOL ({eol_limit} Ah)"
+    )
+
+    fig.update_layout(
+        title=f"Ψηφιακό Δίδυμο Μπαταρίας {selected_bat} — Live Παρακολούθηση & Πρόβλεψη",
+        xaxis_title="Κύκλοι Φόρτισης / Αποφόρτισης",
+        yaxis_title="Χωρητικότητα (Ah)",
+        yaxis=dict(range=[1.0, 2.1]),
+        template="plotly_dark",
+        height=430,
+        margin=dict(l=20, r=20, t=50, b=20)
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    # --- ΚΑΤΩ ΜΕΡΟΣ: EVENT LOG & ΤΕΛΕΥΤΑΙΕΣ ΜΕΤΡΗΣΕΙΣ ---
+    col_left, col_right = st.columns([1.2, 1])
+    
+    with col_left:
+        st.subheader("📋 Live BMS Event Log (Ιστορικό Ειδοποιήσεων)")
+        if st.session_state.event_log:
+            for item in st.session_state.event_log:
+                st.text(item)
+        else:
+            st.info("Δεν έχουν καταγραφεί προειδοποιήσεις ή βλάβες μέχρι στιγμής.")
+
+    with col_right:
+        st.subheader("📊 Τελευταία Πακέτα Τηλεμετρίας")
+        recent_table = history_df[["cycle", "Capacity", "soh", "ambient_temperature"]].tail(5).copy()
+        recent_table.columns = ["Κύκλος", "Χωρητικότητα (Ah)", "SoH (%)", "Θερμ. (°C)"]
+        st.dataframe(recent_table, use_container_width=True, hide_index=True)
+
+# Εκτέλεση του Live Panel
+live_digital_twin_panel()
